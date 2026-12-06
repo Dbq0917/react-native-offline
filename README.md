@@ -557,6 +557,93 @@ fetchData.meta = {
 }
 ```
 
+#### Durable pending queue (persistence, single queue, migration, quarantine, quota)
+
+The Redux `actionQueue` above is in memory, which is enough for short offline
+windows. For flows where the driver signs dozens of orders in a basement with
+no signal, the library also ships a durable `PendingQueue` engine under
+`react-native-offline/offlineQueue` (also exported from the package root). It
+adds the guarantees the in-memory queue cannot provide on its own:
+
+- **Nothing is lost while offline and replays stay ordered.** Every enqueue is
+  persisted immediately; recovery flushes the live head in arrival order with
+  a single flush loop and a catch-up pass, so a flapping connection cannot
+  start two parallel replays.
+- **One queue for every surface, one sign-off once.** A process-wide shared
+  singleton (`getSharedPendingQueue()`) backs all screens/middleware
+  instances. Each sign-off gets an idempotency key (from
+  `meta.dedupeKey` / `meta.signingId` / order id in `payload`, or a content
+  fingerprint); identical sign-offs are collapsed to one row and replayed at
+  most once.
+- **Survives the app being killed.** Rows are written through a synchronous
+  `QueueStorage` adapter (`MemoryQueueStorage` for tests, `AsyncQueueStorage`
+  wrapping `@react-native-async-storage/async-storage` for React Native, or
+  any synchronous KV such as MMKV). Rebuilding the queue over the same storage
+  hydrates the pending sequence.
+- **Reads the old notation and defaults missing stations to headquarters.**
+  The v1 format stored only a flat sequence of action ids (a JSON array of
+  strings/numbers or a delimiter-separated string). `migrateStoredSnapshot`
+  recognises it and reconstructs ordered rows; rows without a station are
+  attributed to `DEFAULT_STATION_ID` (`'HQ'`, 总部).
+- **Corrupt rows are moved aside.** A bad entry (or an unreadable blob) is
+  validated per row and moved to the quarantine storage key instead of
+  throwing, so one damaged action can no longer block the rows behind it.
+- **Quota is spent once per sign-off and the flush stops at the budget.**
+  `quotaBudget` limits distinct sign-off releases; the `QuotaLedger` reserves
+  a slot per idempotency key (duplicates/retries/recovery replays never
+  double-charge). When the budget is exhausted the flush stops and the rest
+  stays persisted; call `setBudget(nextBudget)` and trigger recovery again to
+  continue.
+
+Wire it into the middleware with the `offlineQueue` option. Remember to pass a
+`regexActionType`/`actionTypes` that matches your sign-off action type:
+
+```js
+import {
+  createNetworkMiddleware,
+  PendingQueue,
+  MemoryQueueStorage, // or AsyncQueueStorage with AsyncStorage
+  PENDING_QUEUE_STORAGE_KEY,
+  QUARANTINE_STORAGE_KEY,
+} from 'react-native-offline';
+
+const queueStorage = new MemoryQueueStorage(); // tests / synchronous KV
+const pendingQueue = new PendingQueue({
+  storage: queueStorage,
+  quotaBudget: 200, // optional; omit for unlimited
+});
+
+const networkMiddleware = createNetworkMiddleware({
+  regexActionType: /SIGN_ORDER_REQUEST|FETCH.*REQUEST/,
+  queueReleaseThrottle: 50,
+  offlineQueue: pendingQueue,
+});
+
+// Two screens dispatching the same sign-off share this one queue:
+store.dispatch({
+  type: 'SIGN_ORDER_REQUEST',
+  payload: { orderId: 'ORDER-1001', stationId: 'ST-07' },
+  meta: { retry: true },
+});
+```
+
+For React Native with AsyncStorage, warm the adapter before constructing the
+queue:
+
+```js
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { AsyncQueueStorage, PendingQueue } from 'react-native-offline';
+
+const storage = new AsyncQueueStorage(AsyncStorage);
+await storage.warm([PENDING_QUEUE_STORAGE_KEY, QUARANTINE_STORAGE_KEY]);
+const pendingQueue = new PendingQueue({ storage, quotaBudget: 200 });
+```
+
+The engine is framework-agnostic and can also be used directly
+(`enqueue(action)`, `flush({ dispatch, canContinue, delay })`,
+`getEntries()`, `getQuarantine()`, `getQuotaState()`) with your own dispatch
+function.
+
 ### Other utilities
 
 #### `checkInternetConnection()`

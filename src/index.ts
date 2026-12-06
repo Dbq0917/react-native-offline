@@ -16,3 +16,38 @@ export const createReducer = _reducer;
 export const reducer = _reducer();
 
 export { offlineActionCreators, offlineActionTypes };
+
+export {
+  PendingQueue,
+  getSharedPendingQueue,
+  resetSharedPendingQueue,
+  MemoryQueueStorage,
+  AsyncQueueStorage,
+  QuotaLedger,
+  migrateStoredSnapshot,
+  parseLegacyIdSequence,
+  resolveSigningKey,
+  resolveStation,
+  stableStringify,
+} from './offlineQueue';
+export {
+  PENDING_QUEUE_STORAGE_KEY,
+  QUARANTINE_STORAGE_KEY,
+  PENDING_QUEUE_FORMAT,
+  PENDING_QUEUE_VERSION,
+  DEFAULT_STATION_ID,
+  DEFAULT_STATION_NAME,
+} from './offlineQueue';
+export {
+  QueueStorage,
+  QueueEntry,
+  QuarantinedItem,
+  QuotaSnapshot,
+  PersistedQueueSnapshot,
+  HydrationResult,
+  FlushSummary,
+  PendingQueueOptions,
+  EnqueueOptions,
+  EnqueueResult,
+  FlushOptions,
+} from './offlineQueue';

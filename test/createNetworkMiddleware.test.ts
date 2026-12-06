@@ -1,10 +1,12 @@
 import configureStore from 'redux-mock-store';
 import thunk, { ThunkDispatch } from 'redux-thunk';
 import { Dispatch, AnyAction } from 'redux';
+import isEqual from 'lodash/isEqual';
 import createNetworkMiddleware, {
   createReleaseQueue,
 } from '../src/redux/createNetworkMiddleware';
 import * as actionCreators from '../src/redux/actionCreators';
+import * as actionTypes from '../src/redux/actionTypes';
 import wait from '../src/utils/wait';
 import { SEMAPHORE_COLOR } from '../src/utils/constants';
 
@@ -574,5 +576,90 @@ describe('createNetworkMiddleware with wrong type params', () => {
     expect(() => store.dispatch(action)).toThrow(
       'You should pass an array as actionTypes param',
     );
+  });
+});
+
+describe('createNetworkMiddleware with back-to-back connectivity recovery', () => {
+  // Harness that mimics the reducer: removing an action shrinks the live
+  // queue, so the release loop re-checks what is still pending, just like a
+  // real store would.
+  const setupMiddleware = (
+    actionQueue: ReturnType<typeof getFetchAction>[],
+  ) => {
+    const state = {
+      network: {
+        isConnected: false,
+        isQueuePaused: false,
+        actionQueue: [...actionQueue],
+      },
+    };
+    const dispatched: any[] = [];
+    const getState = () => state;
+    const next = jest.fn((incomingAction: any) => {
+      dispatched.push(incomingAction);
+      if (incomingAction.type === actionTypes.CONNECTION_CHANGE) {
+        state.network.isConnected = incomingAction.payload;
+      }
+      if (incomingAction.type === actionTypes.REMOVE_FROM_ACTION_QUEUE) {
+        const { payload } = incomingAction;
+        state.network.actionQueue = state.network.actionQueue.filter(
+          queued => !isEqual(queued, payload),
+        );
+      }
+    });
+    const middleware = createNetworkMiddleware()({ getState } as any)(
+      next as any,
+    );
+    return { state, dispatched, middleware };
+  };
+
+  it('replays every pending action exactly once across a flapping recovery', async () => {
+    const action1 = getFetchAction('FETCH_FIRST_ORDER_REQUEST');
+    const action2 = getFetchAction('FETCH_SECOND_ORDER_REQUEST');
+    const { state, dispatched, middleware } = setupMiddleware([
+      action1,
+      action2,
+    ]);
+
+    // First recovery starts the single release loop, which throttles itself
+    // between dispatches (default 50ms).
+    const firstFlush = middleware(actionCreators.connectionChange(true));
+
+    // The network flaps again while the first loop is still awaiting: offline
+    // and then a second recovery event.
+    await wait(20);
+    middleware(actionCreators.connectionChange(false));
+    const secondFlush = middleware(actionCreators.connectionChange(true));
+
+    await Promise.all([firstFlush, secondFlush]);
+
+    const replayedActions = dispatched.filter(
+      queued => queued.type === action1.type || queued.type === action2.type,
+    );
+    expect(replayedActions).toEqual([action1, action2]);
+    expect(
+      dispatched.filter(
+        queued => queued.type === actionTypes.REMOVE_FROM_ACTION_QUEUE,
+      ),
+    ).toHaveLength(2);
+    expect(state.network.actionQueue).toEqual([]);
+  });
+
+  it('does not drop actions enqueued while a flush is already running', async () => {
+    const action1 = getFetchAction('FETCH_FIRST_ORDER_REQUEST');
+    const action2 = getFetchAction('FETCH_SECOND_ORDER_REQUEST');
+    const { state, middleware } = setupMiddleware([action1]);
+
+    const firstFlush = middleware(actionCreators.connectionChange(true));
+    // A flapping recovery happens while the first loop is still flushing, and
+    // a new action lands in the queue during the offline window.
+    await wait(20);
+    middleware(actionCreators.connectionChange(false));
+    const secondFlush = middleware(actionCreators.connectionChange(true));
+    state.network.actionQueue.push(action2);
+
+    await Promise.all([firstFlush, secondFlush]);
+
+    expect(state.network.actionQueue).toEqual([]);
   });
 });

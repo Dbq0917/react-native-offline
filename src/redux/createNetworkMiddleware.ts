@@ -10,6 +10,8 @@ import * as networkActionTypes from './actionTypes';
 import wait from '../utils/wait';
 import { NetworkState, EnqueuedAction } from '../types';
 import { SEMAPHORE_COLOR } from '../utils/constants';
+import getSimilarActionInQueue from '../utils/getSimilarActionInQueue';
+import { PendingQueue } from '../offlineQueue';
 
 type GetState = MiddlewareAPI<Dispatch, State>['getState'];
 type State = {
@@ -21,6 +23,12 @@ type Arguments = {
   actionTypes: ActionType;
   queueReleaseThrottle: number;
   shouldDequeueSelector: (state: State) => boolean;
+  /**
+   * Optional durable shared pending queue. When provided, offline sign-offs
+   * are enqueued there (persisted, deduplicated, migrated, quota-gated) and
+   * recovery flushes are driven by it instead of the in-memory Redux queue.
+   */
+  offlineQueue?: PendingQueue;
 };
 
 const DEFAULT_ARGUMENTS: Arguments = {
@@ -32,6 +40,11 @@ const DEFAULT_ARGUMENTS: Arguments = {
 
 // because I don't know how many middlewares would be added, thunk, oberservable etc
 type StoreDispatch = (...args: any[]) => any;
+
+type FlushState = {
+  isFlushing: boolean;
+  needsRerun: boolean;
+};
 
 function validateParams(regexActionType: RegExp, actionTypes: ActionType) {
   if ({}.toString.call(regexActionType) !== '[object RegExp]')
@@ -109,19 +122,56 @@ export const createReleaseQueue = (
   next: StoreDispatch,
   delay: number,
   shouldDequeueSelector: Arguments['shouldDequeueSelector'],
+  externalFlushState?: FlushState,
 ) => async (queue: EnqueuedAction[]) => {
-  // eslint-disable-next-line
-  for (const action of queue) {
-    const state = getState();
-    const { isConnected, isQueuePaused } = state.network;
-    if (isConnected && !isQueuePaused && shouldDequeueSelector(state)) {
-      next(removeActionFromQueue(action));
-      next(action);
-      // eslint-disable-next-line
-      await wait(delay);
-    } else {
-      break;
-    }
+  // One release loop per middleware instance. A recovery event that lands
+  // while a flush is running only schedules a catch-up pass instead of
+  // starting a second loop that would replay the same actions twice.
+  const flushState: FlushState = externalFlushState || {
+    isFlushing: false,
+    needsRerun: false,
+  };
+  if (flushState.isFlushing) {
+    flushState.needsRerun = true;
+    return;
+  }
+  flushState.isFlushing = true;
+
+  try {
+    do {
+      flushState.needsRerun = false;
+      // Always work against the live queue so actions enqueued while offline
+      // or while a flush is running are reached on the catch-up pass.
+      const { network } = getState();
+      const liveQueue = network.actionQueue || queue;
+      for (let index = 0; index < liveQueue.length; index += 1) {
+        const action = liveQueue[index];
+        const state = getState();
+        const {
+          isConnected,
+          isQueuePaused,
+          actionQueue: currentQueue,
+        } = state.network;
+        if (!(isConnected && !isQueuePaused && shouldDequeueSelector(state))) {
+          break;
+        }
+        // Re-check the live queue right before dispatching: if another loop
+        // or a dismissal already took this action, skip it instead of
+        // replaying a duplicate request.
+        if (!getSimilarActionInQueue(action, currentQueue || liveQueue)) {
+          // eslint-disable-next-line no-continue
+          continue;
+        }
+        next(removeActionFromQueue(action));
+        next(action);
+        // eslint-disable-next-line no-await-in-loop
+        await wait(delay);
+      }
+      // Actions queued while offline (or while this flush was running) are
+      // picked up by the catch-up pass, so nothing is ever dropped.
+    } while (flushState.needsRerun);
+  } finally {
+    flushState.isFlushing = false;
   }
 };
 
@@ -130,58 +180,90 @@ function createNetworkMiddleware({
   actionTypes = DEFAULT_ARGUMENTS.actionTypes,
   queueReleaseThrottle = DEFAULT_ARGUMENTS.queueReleaseThrottle,
   shouldDequeueSelector = DEFAULT_ARGUMENTS.shouldDequeueSelector,
+  offlineQueue,
 }: Partial<Arguments> = {}): Middleware<{}, State, Dispatch> {
   return ({ getState }: MiddlewareAPI<Dispatch, State>) => (
     next: StoreDispatch,
-  ) => (action: EnqueuedAction) => {
-    const { isConnected, actionQueue, isQueuePaused } = getState().network;
-    const releaseQueue = createReleaseQueue(
-      getState,
-      next,
-      queueReleaseThrottle,
-      shouldDequeueSelector,
-    );
-    validateParams(regexActionType, actionTypes);
-
-    const shouldInterceptAction = checkIfActionShouldBeIntercepted(
-      action,
-      regexActionType,
-      actionTypes,
-    );
-
-    if (shouldInterceptAction && isConnected !== true) {
-      // Offline, preventing the original action from being dispatched.
-      // Dispatching an internal action instead.
-      return next(fetchOfflineMode(action));
-    }
-
-    const isBackOnline = didComeBackOnline(action, isConnected);
-    const hasQueueBeenResumed = didQueueResume(action, isQueuePaused);
-
-    const shouldDequeue =
-      (isBackOnline || (isConnected && hasQueueBeenResumed)) &&
-      shouldDequeueSelector(getState());
-
-    if (shouldDequeue) {
-      // Dispatching queued actions in order of arrival (if we have any)
-      next(action);
-      return releaseQueue(actionQueue);
-    }
-
-    // Checking if we have a dismissal case
-    // narrow down type from thunk to only pass in actions with type -> AnyAction
-    if ('type' in action) {
-      const isAnyActionToBeDismissed = findActionToBeDismissed(
-        action,
-        actionQueue,
+  ) => {
+    // Shared across every dispatch of this middleware instance so two
+    // recovery events cannot start two parallel release loops.
+    const flushState: FlushState = { isFlushing: false, needsRerun: false };
+    return (action: EnqueuedAction) => {
+      const { isConnected, actionQueue, isQueuePaused } = getState().network;
+      const releaseQueue = createReleaseQueue(
+        getState,
+        next,
+        queueReleaseThrottle,
+        shouldDequeueSelector,
+        flushState,
       );
-      if (isAnyActionToBeDismissed && !isConnected) {
-        next(dismissActionsFromQueue(action.type));
-      }
-    }
+      validateParams(regexActionType, actionTypes);
 
-    // Proxy the original action to the next middleware on the chain or final dispatch
-    return next(action);
+      const shouldInterceptAction = checkIfActionShouldBeIntercepted(
+        action,
+        regexActionType,
+        actionTypes,
+      );
+
+      if (shouldInterceptAction && isConnected !== true) {
+        // Offline, preventing the original action from being dispatched.
+        // Dispatching an internal action instead.
+        // The durable queue deduplicates, attributes the station (default HQ),
+        // persists the row and applies the quota, so the sign-off survives a
+        // process kill and is replayed in order on recovery.
+        if (offlineQueue) {
+          offlineQueue.enqueue(action);
+        }
+        return next(fetchOfflineMode(action));
+      }
+
+      const isBackOnline = didComeBackOnline(action, isConnected);
+      const hasQueueBeenResumed = didQueueResume(action, isQueuePaused);
+
+      const shouldDequeue =
+        (isBackOnline || (isConnected && hasQueueBeenResumed)) &&
+        shouldDequeueSelector(getState());
+
+      if (shouldDequeue) {
+        // Dispatching queued actions in order of arrival (if we have any)
+        next(action);
+        if (offlineQueue) {
+          return offlineQueue.flush({
+            delay: queueReleaseThrottle,
+            canContinue: () => {
+              const networkState = getState().network;
+              return (
+                networkState.isConnected === true &&
+                !networkState.isQueuePaused &&
+                shouldDequeueSelector(getState())
+              );
+            },
+            dispatch: queuedAction => {
+              // Keep the legacy Redux actionQueue in sync for actions that were
+              // also enqueued through FETCH_OFFLINE_MODE (meta.retry).
+              next(removeActionFromQueue(queuedAction));
+              next(queuedAction);
+            },
+          });
+        }
+        return releaseQueue(actionQueue);
+      }
+
+      // Checking if we have a dismissal case
+      // narrow down type from thunk to only pass in actions with type -> AnyAction
+      if ('type' in action) {
+        const isAnyActionToBeDismissed = findActionToBeDismissed(
+          action,
+          actionQueue,
+        );
+        if (isAnyActionToBeDismissed && !isConnected) {
+          next(dismissActionsFromQueue(action.type));
+        }
+      }
+
+      // Proxy the original action to the next middleware on the chain or final dispatch
+      return next(action);
+    };
   };
 }
 
