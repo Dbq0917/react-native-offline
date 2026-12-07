@@ -34,6 +34,7 @@ A comprehensive [example app](/example) is available within Expo to play with th
     - [`createNetworkMiddleware`](#createnetworkmiddleware)
     - [`Offline Queue`](#offline-queue)
   - [Other Utilities](#other-utilities)
+    - [`probeInternetConnection`](#probeinternetconnection)
     - [`checkInternetConnection`](#checkinternetconnection)
 - [Miscellanea](#miscellanea)
   - [FAQ](#faq)
@@ -108,10 +109,11 @@ To request network info in Android an extra step is required, so you should add 
 `<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />`
 
 ### Version Compatibility table
-| react-native-offline                      | Netinfo | Expo SDK    | Web support |
-| -------------------------    | --------  | -------     | ----- |
-| 5.8.0                 | 5.x.x       |      < 41     | No |
-| 6.0.0 | 6.x.x  | 41+ | Yes |
+
+| react-native-offline | Netinfo | Expo SDK | Web support |
+| -------------------- | ------- | -------- | ----------- |
+| 5.8.0                | 5.x.x   | < 41     | No          |
+| 6.0.0                | 6.x.x   | 41+      | Yes         |
 
 If you are using the [managed workflow](https://docs.expo.io/versions/latest/introduction/managed-vs-bare/#managed-workflow), you don't need to install any extra dependency. Expo SDK already ships in with `NetInfo`.
 
@@ -151,7 +153,7 @@ type Props = {
 
 `children`: a React Element. This is the only required prop.
 
-`pingTimeout`: amount of time (in ms) that the component should wait for the ping response. Defaults to `10000` ms. If you want to use a different value, it's recommended to use a higher one.
+`pingTimeout`: upper bound (in ms) for a whole connectivity probe, including the NetInfo lookup and the ping response. Defaults to `10000` ms. A probe that exceeds it is treated as offline. If you want to use a different value, it's recommended to use a higher one.
 
 `pingServerUrl`: remote server to ping to. Defaults to `https://www.google.com/` since it's probably one the most stable servers out there, but you can provide your own if needed. Warning: www.google.com is a blocked domain in China, so if you need your app to be accessible from there, you MUST use another domain.
 
@@ -192,7 +194,10 @@ React component that subscribes to connectivity changes. It requires a function 
 
 ```js
 type NetworkState = {
-  isConnected: boolean,
+  isConnected: boolean | null,
+  status: 'online' | 'offline' | 'unknown',
+  credential: string | null,
+  isCaptivePortal: boolean,
 }
 
 type Props = {
@@ -559,6 +564,45 @@ fetchData.meta = {
 
 ### Other utilities
 
+#### `probeInternetConnection()`
+
+Detailed on-demand probe. Unlike a plain yes/no check, it distinguishes:
+
+- `online` (`isConnected: true`) when the ping server was reached normally.
+- `offline` (`isConnected: false`) when the probe reached a captive portal,
+  the request timed out, or the ping returned an error. Captive portals are
+  reported with `isCaptivePortal: true` and are never treated as online.
+- `unknown` (`isConnected: null`) when no conclusion could be reached, for
+  example because the request failed before receiving any response.
+
+Every result contains a `credential` unique to that probe. When several probes
+overlap (flapping signal, an interval tick, or a NetInfo event), only the result
+whose credential is still latest should be applied. The provider components do
+this automatically; use `isLatestProbeCredential(result.credential)` when you
+call the utility directly.
+
+```js
+probeInternetConnection(
+  url?: string = 'https://www.google.com/',
+  timeout?: number = 10000,
+  shouldPing?: boolean = true,
+  method?: HTTPMethod = 'HEAD',
+  customHeaders?: HTTPHeaders = {},
+  credential?: string
+): Promise<{
+  status: 'online' | 'offline' | 'unknown',
+  credential: string,
+  isConnected: boolean | null,
+  isCaptivePortal: boolean,
+  reason: string,
+  timedOut: boolean,
+  httpStatus?: number,
+}>
+```
+
+`timeout` bounds the entire connection attempt. If it expires the result is
+`offline` with `timedOut: true`.
+
 #### `checkInternetConnection()`
 
 Utility function that allows you to query for internet connectivity on demand. If you have integrated this library with redux, you can then dispatch a `CONNECTION_CHANGE` action type to inform the `network` reducer accordingly and keep it up to date. Check the example below.
@@ -571,8 +615,12 @@ checkInternetConnection(
   pingTimeout?: number = 10000,
   shouldPing?: boolean = true,
   method?: HTTPMethod = 'HEAD'
-): Promise<boolean>
+): Promise<boolean | null>
 ```
+
+This convenience method keeps the historical boolean result. Use
+`probeInternetConnection` when you need the tri-state status or the probe
+credential.
 
 ##### Example
 

@@ -22,6 +22,7 @@ import { connectionChange } from '../src/redux/actionCreators';
 import { networkSelector } from '../src/redux/createReducer';
 
 import checkInternetAccess from '../src/utils/checkInternetAccess';
+import { getLatestProbeCredential } from '../src/utils/probeCredential';
 import { DEFAULT_ARGS } from '../src/utils/constants';
 
 const args = DEFAULT_ARGS;
@@ -308,16 +309,24 @@ describe('sagas', () => {
 
     it('calls checkInternetAccess AND handleConnectivityChange', () => {
       params.pingInBackground = true;
-      const saga = testSaga(checkInternetAccessSaga, params);
+      const saga = testSaga(checkInternetAccessSaga, params).next();
+      const credential = getLatestProbeCredential();
       saga
-        .next()
         .call(checkInternetAccess, {
           url: params.pingServerUrl,
           timeout: params.pingTimeout,
           method: params.httpMethod,
           customHeaders: params.customHeaders,
+          credential,
         })
-        .next(true)
+        .next({
+          status: 'online',
+          credential,
+          isConnected: true,
+          isCaptivePortal: false,
+          reason: 'reachable',
+          timedOut: false,
+        })
         .call(handleConnectivityChange, true)
         .next()
         .isDone();

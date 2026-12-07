@@ -36,7 +36,16 @@ const unsubscribe = jest.fn();
 const fetch = NetInfo.fetch as jest.Mock;
 jest.mock('../src/utils/checkConnectivityInterval');
 jest.mock('../src/utils/checkInternetAccess', () =>
-  jest.fn().mockResolvedValue(true),
+  jest.fn(({ credential }) =>
+    Promise.resolve({
+      status: 'online',
+      credential,
+      isConnected: true,
+      isCaptivePortal: false,
+      reason: 'reachable',
+      timedOut: false,
+    }),
+  ),
 );
 
 /**
@@ -88,7 +97,12 @@ describe('NetworkConnectivity', () => {
   it('passes the connection state into the FACC', () => {
     const children = jest.fn();
     shallow(getElement({ props: { children } }));
-    expect(children).toHaveBeenCalledWith({ isConnected: null });
+    expect(children).toHaveBeenCalledWith({
+      isConnected: null,
+      status: 'unknown',
+      credential: null,
+      isCaptivePortal: false,
+    });
   });
 
   describe('componentDidMount', () => {
@@ -286,10 +300,64 @@ describe('NetworkConnectivity', () => {
         timeout: props.pingTimeout,
         method: props.httpMethod,
         customHeaders: props.customHeaders,
+        credential: expect.any(String),
       });
-      expect(mockHandleConnectivityChange).toHaveBeenCalledWith({
+      expect(mockHandleConnectivityChange).toHaveBeenCalledWith(
+        { isConnected: true },
+        expect.objectContaining({
+          status: 'online',
+          isConnected: true,
+        }),
+      );
+    });
+
+    it('ignores a stale probe result when a newer probe already finished', async () => {
+      AppState.currentState = 'active';
+      let resolveFirst: (value: any) => void = () => undefined;
+      let resolveSecond: (value: any) => void = () => undefined;
+      let firstCredential = '';
+      let secondCredential = '';
+
+      (checkInternetAccess as jest.Mock)
+        .mockImplementationOnce(({ credential }) => {
+          firstCredential = credential;
+          return new Promise(resolve => {
+            resolveFirst = result =>
+              resolve({ ...result, credential: firstCredential });
+          });
+        })
+        .mockImplementationOnce(({ credential }) => {
+          secondCredential = credential;
+          return new Promise(resolve => {
+            resolveSecond = result =>
+              resolve({ ...result, credential: secondCredential });
+          });
+        });
+
+      const wrapper = shallow<NetworkConnectivity>(getElement());
+      const firstCheck = wrapper.instance().checkInternet();
+      const secondCheck = wrapper.instance().checkInternet();
+
+      resolveSecond({
+        status: 'online',
         isConnected: true,
+        isCaptivePortal: false,
+        reason: 'reachable',
+        timedOut: false,
       });
+      await secondCheck;
+      expect(wrapper.state('isConnected')).toBe(true);
+
+      resolveFirst({
+        status: 'offline',
+        isConnected: false,
+        isCaptivePortal: false,
+        reason: 'http-error',
+        timedOut: false,
+      });
+      await firstCheck;
+      expect(wrapper.state('isConnected')).toBe(true);
+      expect(wrapper.state('credential')).toBe(secondCredential);
     });
   });
 
@@ -350,7 +418,12 @@ describe('NetworkConnectivity', () => {
           isConnectionExpensive: false,
         },
       });
-      expect(mockSetState).toHaveBeenCalledWith({ isConnected: true });
+      expect(mockSetState).toHaveBeenCalledWith({
+        isConnected: true,
+        status: 'online',
+        credential: null,
+        isCaptivePortal: false,
+      });
 
       wrapper.instance().handleConnectivityChange({
         type: 'none' as NetInfoStateType.none,
@@ -358,7 +431,12 @@ describe('NetworkConnectivity', () => {
         isInternetReachable: false,
         details: null,
       });
-      expect(mockSetState).toHaveBeenCalledWith({ isConnected: false });
+      expect(mockSetState).toHaveBeenCalledWith({
+        isConnected: false,
+        status: 'offline',
+        credential: null,
+        isCaptivePortal: false,
+      });
     });
   });
 

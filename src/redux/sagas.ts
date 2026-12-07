@@ -4,8 +4,14 @@ import { AppState, Platform } from 'react-native';
 import NetInfo, { NetInfoState } from '@react-native-community/netinfo';
 import { networkSelector } from './createReducer';
 import checkInternetAccess from '../utils/checkInternetAccess';
+import {
+  createProbeCredential,
+  invalidateProbeCredential,
+  isLatestProbeCredential,
+} from '../utils/probeCredential';
+import normalizeInternetAccessResult from '../utils/normalizeInternetAccessResult';
 import { connectionChange } from './actionCreators';
-import { ConnectivityArgs, NetworkState } from '../types';
+import { ConnectivityArgs, InternetAccessResult, NetworkState } from '../types';
 import {
   DEFAULT_TIMEOUT,
   DEFAULT_PING_SERVER_URL,
@@ -135,6 +141,7 @@ export function* connectionHandler({
       customHeaders,
     });
   } else {
+    invalidateProbeCredential();
     yield fork(handleConnectivityChange, isConnected);
   }
 }
@@ -204,13 +211,22 @@ export function* checkInternetAccessSaga({
   if (pingInBackground === false && AppState.currentState !== 'active') {
     return; // <-- Return early as we don't care about connectivity if app is not in foreground.
   }
-  const hasInternetAccess = yield call(checkInternetAccess, {
+  const credential = createProbeCredential();
+  const rawResult = yield call(checkInternetAccess, {
     url: pingServerUrl,
     timeout: pingTimeout,
     method: httpMethod,
     customHeaders,
+    credential,
   });
-  yield call(handleConnectivityChange, hasInternetAccess);
+  const result: InternetAccessResult = normalizeInternetAccessResult(
+    rawResult,
+    credential,
+  );
+  if (!isLatestProbeCredential(credential)) {
+    return;
+  }
+  yield call(handleConnectivityChange, result.isConnected);
 }
 
 /**

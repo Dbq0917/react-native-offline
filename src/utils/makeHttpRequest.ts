@@ -23,7 +23,25 @@ type Options = {
 
 type ResolvedValue = {
   status: number;
+  responseURL?: string;
+  contentType?: string;
 };
+
+export type HttpRequestFailureReason =
+  | 'http-error'
+  | 'network-error'
+  | 'timeout'
+  | 'aborted';
+
+type RejectedValue = {
+  status: number;
+  reason: HttpRequestFailureReason;
+  timedOut: boolean;
+};
+
+export interface HttpRequestPromise extends Promise<ResolvedValue> {
+  abort?: () => void;
+}
 
 export const headers = {
   'Cache-Control': CACHE_HEADER_VALUE,
@@ -41,7 +59,6 @@ export const headers = {
  * @returns {Promise}
  */
 
-type PromiseHandler = (args: ResolvedValue) => void;
 const DEFAULT_OPTIONS: Options = {
   method: DEFAULT_HTTP_METHOD,
   url: DEFAULT_PING_SERVER_URL,
@@ -56,39 +73,78 @@ export default function makeHttpRequest(args?: Options) {
     customHeaders = DEFAULT_CUSTOM_HEADERS,
     testMethod,
   } = args || DEFAULT_OPTIONS;
-  return new Promise((resolve: PromiseHandler, reject: PromiseHandler) => {
-    // @ts-ignore
-    const xhr = new XMLHttpRequest(testMethod);
-    xhr.open(method, url);
-    xhr.timeout = timeout;
-    xhr.onload = function onLoad() {
-      // 3xx is a valid response for us, since the server was reachable
-      if (this.status >= 200 && this.status < 400) {
-        resolve({
+  // @ts-ignore
+  const xhr: XMLHttpRequest = new XMLHttpRequest(testMethod);
+  const request = new Promise<ResolvedValue>(
+    (resolve: (value: ResolvedValue) => void, reject: (value: any) => void) => {
+      xhr.open(method, url);
+      xhr.timeout = timeout;
+      let settled = false;
+      const fail = (error: RejectedValue) => {
+        if (!settled) {
+          settled = true;
+          reject(error);
+        }
+      };
+      const succeed = (value: ResolvedValue) => {
+        if (!settled) {
+          settled = true;
+          resolve(value);
+        }
+      };
+      xhr.onload = function onLoad() {
+        // 3xx is a valid response for us, since the server was reachable
+        if (this.status >= 200 && this.status < 400) {
+          const response: ResolvedValue = {
+            status: this.status,
+          };
+          if (typeof this.responseURL === 'string' && this.responseURL) {
+            response.responseURL = this.responseURL;
+          }
+          if (typeof this.getResponseHeader === 'function') {
+            const contentType = this.getResponseHeader('content-type');
+            if (contentType) {
+              response.contentType = contentType;
+            }
+          }
+          succeed(response);
+        } else {
+          fail({
+            status: this.status,
+            reason: 'http-error',
+            timedOut: false,
+          });
+        }
+      };
+      xhr.onerror = function onError() {
+        fail({
           status: this.status,
+          reason: 'network-error',
+          timedOut: false,
         });
-      } else {
-        reject({
+      };
+      xhr.ontimeout = function onTimeOut() {
+        fail({
           status: this.status,
+          reason: 'timeout',
+          timedOut: true,
         });
-      }
-    };
-    xhr.onerror = function onError() {
-      reject({
-        status: this.status,
-      });
-    };
-    xhr.ontimeout = function onTimeOut() {
-      reject({
-        status: this.status,
-      });
-    };
+      };
 
-    const combinedHeaders = { ...headers, ...customHeaders };
-    Object.keys(combinedHeaders).forEach(key => {
-      const k = key as keyof typeof headers;
-      xhr.setRequestHeader(k, combinedHeaders[k]);
-    });
-    xhr.send(null);
-  });
+      const combinedHeaders = { ...headers, ...customHeaders };
+      Object.keys(combinedHeaders).forEach(key => {
+        const k = key as keyof typeof headers;
+        xhr.setRequestHeader(k, combinedHeaders[k]);
+      });
+      xhr.send(null);
+    },
+  );
+
+  const httpRequest = request as HttpRequestPromise;
+  httpRequest.abort = () => {
+    if (typeof xhr.abort === 'function') {
+      xhr.abort();
+    }
+  };
+  return httpRequest;
 }

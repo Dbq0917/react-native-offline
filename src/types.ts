@@ -19,13 +19,39 @@ export interface FluxAction<T = any> extends AnyAction {
   meta?: MetaProps;
 }
 
-export interface NetworkState extends ConnectivityState {
+export interface NetworkState extends ConnectionState {
   isQueuePaused: boolean;
   actionQueue: EnqueuedAction[];
 }
 
-export type ConnectivityState = {
+export type ConnectionState = {
   isConnected: boolean | null;
+};
+
+export type InternetAccessStatus = 'online' | 'offline' | 'unknown';
+
+export type InternetAccessReason =
+  | 'reachable'
+  | 'http-error'
+  | 'network-error'
+  | 'timeout'
+  | 'captive-portal'
+  | 'invalid-response';
+
+export type InternetAccessResult = {
+  status: InternetAccessStatus;
+  credential: string;
+  isConnected: boolean | null;
+  isCaptivePortal: boolean;
+  reason: InternetAccessReason;
+  timedOut: boolean;
+  httpStatus?: number;
+};
+
+export type ConnectivityState = ConnectionState & {
+  status: InternetAccessStatus;
+  credential: string | null;
+  isCaptivePortal: boolean;
 };
 
 export type HTTPMethod = 'HEAD' | 'OPTIONS';

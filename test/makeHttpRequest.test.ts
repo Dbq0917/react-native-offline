@@ -155,7 +155,11 @@ describe('makeHttpRequest', () => {
           testMethod: 'onload/4xx',
         });
       } catch (e) {
-        expect(e).toEqual({ status: 403 });
+        expect(e).toEqual({
+          status: 403,
+          reason: 'http-error',
+          timedOut: false,
+        });
       }
 
       try {
@@ -164,7 +168,11 @@ describe('makeHttpRequest', () => {
           testMethod: 'onload/5xx',
         });
       } catch (e) {
-        expect(e).toEqual({ status: 500 });
+        expect(e).toEqual({
+          status: 500,
+          reason: 'http-error',
+          timedOut: false,
+        });
       }
     });
   });
@@ -177,7 +185,11 @@ describe('makeHttpRequest', () => {
           testMethod: 'onerror',
         });
       } catch (e) {
-        expect(e).toEqual({ status: -1 });
+        expect(e).toEqual({
+          status: -1,
+          reason: 'network-error',
+          timedOut: false,
+        });
       }
     });
   });
@@ -190,7 +202,11 @@ describe('makeHttpRequest', () => {
           testMethod: 'ontimeout',
         });
       } catch (e) {
-        expect(e).toEqual({ status: -1 });
+        expect(e).toEqual({
+          status: -1,
+          reason: 'timeout',
+          timedOut: true,
+        });
       }
     });
   });

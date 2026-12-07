@@ -3,15 +3,29 @@ import { AppState, Platform } from 'react-native';
 import NetInfo, { NetInfoState } from '@react-native-community/netinfo';
 import * as connectivityInterval from '../utils/checkConnectivityInterval';
 import checkInternetAccess from '../utils/checkInternetAccess';
-import { ConnectivityArgs, ConnectivityState } from '../types';
-import { DEFAULT_ARGS } from '../utils/constants';
+import {
+  createProbeCredential,
+  invalidateProbeCredential,
+  isLatestProbeCredential,
+} from '../utils/probeCredential';
+import withTimeout from '../utils/withTimeout';
+import normalizeInternetAccessResult from '../utils/normalizeInternetAccessResult';
+import {
+  ConnectivityArgs,
+  ConnectivityState,
+  InternetAccessResult,
+} from '../types';
+import { DEFAULT_ARGS, INTERNET_ACCESS_STATUS } from '../utils/constants';
 
 export type RequiredProps = {
   children: (state: ConnectivityState) => React.ReactNode;
 } & DefaultProps;
 
 export type DefaultProps = ConnectivityArgs & {
-  onConnectivityChange: (isConnected: boolean | null) => void;
+  onConnectivityChange: (
+    isConnected: boolean | null,
+    result?: InternetAccessResult,
+  ) => void;
 };
 
 function validateProps(props: RequiredProps) {
@@ -47,18 +61,23 @@ class NetworkConnectivity extends React.PureComponent<
   RequiredProps,
   ConnectivityState
 > {
-  private unsubscribe: () => void = () => undefined;
-
   static defaultProps = {
     ...DEFAULT_ARGS,
     onConnectivityChange: () => undefined,
   };
+
+  private unsubscribe: () => void = () => undefined;
+
+  private lastProbeResult: InternetAccessResult | null = null;
 
   constructor(props: RequiredProps) {
     super(props);
     validateProps(props);
     this.state = {
       isConnected: null,
+      status: INTERNET_ACCESS_STATUS.UNKNOWN,
+      credential: null,
+      isCaptivePortal: false,
     };
   }
 
@@ -69,8 +88,18 @@ class NetworkConnectivity extends React.PureComponent<
     this.unsubscribe = NetInfo.addEventListener(handler);
     // On Android the listener does not fire on startup
     if (Platform.OS === 'android') {
-      const netInfoState = await NetInfo.fetch();
-      handler(netInfoState);
+      const netInfoOutcome = await withTimeout(
+        NetInfo.fetch(),
+        this.props.pingTimeout,
+      );
+      if (netInfoOutcome.timedOut) {
+        invalidateProbeCredential();
+        this.handleConnectivityChange(({
+          isConnected: false,
+        } as unknown) as NetInfoState);
+      } else {
+        handler(netInfoOutcome.value);
+      }
     }
     if (pingInterval > 0) {
       connectivityInterval.setup(this.intervalHandler, pingInterval);
@@ -84,13 +113,14 @@ class NetworkConnectivity extends React.PureComponent<
       this.checkInternet();
     }
     if (prevState.isConnected !== isConnected) {
-      onConnectivityChange(isConnected);
+      onConnectivityChange(isConnected, this.lastProbeResult || undefined);
     }
   }
 
   componentWillUnmount() {
     this.unsubscribe();
     connectivityInterval.clear();
+    invalidateProbeCredential();
   }
 
   getConnectionChangeHandler() {
@@ -102,6 +132,7 @@ class NetworkConnectivity extends React.PureComponent<
 
   handleNetInfoChange = (connectionState: NetInfoState) => {
     if (!connectionState.isConnected) {
+      invalidateProbeCredential();
       this.handleConnectivityChange(connectionState);
     } else {
       this.checkInternet();
@@ -119,20 +150,43 @@ class NetworkConnectivity extends React.PureComponent<
     if (pingInBackground === false && AppState.currentState !== 'active') {
       return; // <-- Return early as we don't care about connectivity if app is not in foreground.
     }
-    const [hasInternetAccess, netInfoState] = await Promise.all([
+    const credential = createProbeCredential();
+    const [rawProbeResult, netInfoOutcome] = await Promise.all([
       checkInternetAccess({
         url: pingServerUrl,
         timeout: pingTimeout,
         method: httpMethod,
         customHeaders,
+        credential,
       }),
-      NetInfo.fetch(),
+      withTimeout(NetInfo.fetch(), pingTimeout).catch(() => ({
+        timedOut: true as true,
+      })),
     ]);
 
-    this.handleConnectivityChange({
-      ...netInfoState,
-      isConnected: hasInternetAccess,
-    } as NetInfoState);
+    const probeResult = normalizeInternetAccessResult(
+      rawProbeResult,
+      credential,
+    );
+
+    if (!isLatestProbeCredential(probeResult.credential)) {
+      return;
+    }
+
+    const netInfoState = netInfoOutcome.timedOut
+      ? ({ isConnected: probeResult.isConnected } as NetInfoState)
+      : {
+          ...netInfoOutcome.value,
+          isConnected: probeResult.isConnected,
+        };
+
+    this.handleConnectivityChange(
+      {
+        ...netInfoState,
+        isConnected: probeResult.isConnected,
+      } as NetInfoState,
+      probeResult,
+    );
   };
 
   intervalHandler = () => {
@@ -144,9 +198,31 @@ class NetworkConnectivity extends React.PureComponent<
     this.checkInternet();
   };
 
-  handleConnectivityChange = ({ isConnected }: NetInfoState) => {
+  handleConnectivityChange = (
+    { isConnected }: NetInfoState,
+    probeResult?: InternetAccessResult,
+  ) => {
+    if (probeResult && !isLatestProbeCredential(probeResult.credential)) {
+      return;
+    }
+
+    this.lastProbeResult = probeResult || null;
+
+    let status = INTERNET_ACCESS_STATUS.UNKNOWN;
+    if (probeResult) {
+      const { status: probeStatus } = probeResult;
+      status = probeStatus;
+    } else if (isConnected === true) {
+      status = INTERNET_ACCESS_STATUS.ONLINE;
+    } else if (isConnected === false) {
+      status = INTERNET_ACCESS_STATUS.OFFLINE;
+    }
+
     this.setState({
       isConnected,
+      status,
+      credential: probeResult ? probeResult.credential : null,
+      isCaptivePortal: probeResult ? probeResult.isCaptivePortal : false,
     });
   };
 
